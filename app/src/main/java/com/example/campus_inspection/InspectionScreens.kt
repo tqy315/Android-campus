@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.map
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.lazy.items
 import org.json.JSONArray
+import org.json.JSONObject
 
 @Composable fun Tasks(vm: InspectionController, rows: List<Inspection>, name: String, begin: () -> Unit, search: () -> Unit) {
     var filter by rememberSaveable(vm.room) { mutableStateOf("全部") }
@@ -154,6 +155,146 @@ import org.json.JSONArray
                     ctx.tell("已保存到本机")
                 } catch(e:Exception) { ctx.tell("保存失败，请重试") }
                 finally { busy=false }
+            }
+        }
+    }
+}
+
+@Composable fun RecordCard(r:Inspection, op:Pending?, open:()->Unit) {
+    Panel(click=open) {
+        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(11.dp)) {
+            Tile(if(r.status=="正常") Symbol.CHECK else Symbol.ALERT,tone(r.status))
+            Column(Modifier.weight(1f)) {
+                Title(r.deviceName,16)
+                Caption("${r.room}  ·  ${r.inspector}  ·  ${stamp(r.time,"HH:mm")}")
+            }
+            Pill(r.status)
+        }
+        Caption(listOfNotNull(r.category.takeIf{it.isNotEmpty()}?.let { "$it · ${r.severity}危" },
+            "${r.pictures().size} 张照片",if(op==null) null else if(op.conflict.isNotBlank()) "同步冲突" else "待同步").joinToString("    "))
+    }
+}
+
+@Composable fun History(vm:InspectionController, records:List<Inspection>, queue:List<Pending>) {
+    var search by rememberSaveable { mutableStateOf("") }
+    var severity by rememberSaveable { mutableStateOf("全部等级") }
+    val selected=vm.filter
+    val visible=records.filter { r ->
+        val today=stamp(now(),"yyyyMMdd")==stamp(r.time,"yyyyMMdd")
+        val state=when(selected) {
+            "全部" -> true
+            "异常" -> r.status!="正常"
+            "今日异常" -> today && r.status!="正常"
+            "今日正常" -> today && r.status=="正常"
+            else -> r.status==selected
+        }
+        state && (severity=="全部等级" || severity==r.severity) &&
+            (r.deviceName+r.room+r.deviceId+r.address).contains(search.trim(),true)
+    }
+    Bar("巡检记录") { Pill("${visible.size} 条") }
+    Feed {
+        item { Field("搜索设备、教室或编号",search) { search=it } }
+        item { Choices(listOf("全部","正常","异常")+stages.drop(1)+listOf("今日正常","今日异常"),selected) {
+            vm.filter=it;severity="全部等级"
+        } }
+        if(selected !in listOf("全部","正常","今日正常")) item {
+            Choices(listOf("全部等级","低","中","高"),severity) {severity=it}
+        }
+        if(visible.isEmpty()) item { Empty("没有符合条件的记录","试试切换筛选条件，或完成一次巡检。") }
+        visible.groupBy { stamp(it.time,"yyyy年M月d日") }.forEach { (day, entries) ->
+            item { Caption("$day   ·   ${entries.size} 条") }
+            items(entries,key={it.id}) { r -> RecordCard(r,queue.find { it.id==r.id }) { vm.detail=r.id } }
+        }
+    }
+}
+
+@Composable fun Detail(vm:InspectionController,id:String,name:String,op:Pending?) {
+    val row by remember(id) { vm.dao.observe(id) }.collectAsState(null)
+    val ctx=LocalContext.current
+    val scope=rememberCoroutineScope()
+    val r=row ?: return
+    var editing by rememberSaveable { mutableStateOf(false) }
+    var ask by remember { mutableStateOf(false) }
+    Bar(if(r.status=="正常") "巡检详情" else "工单详情",{vm.detail=null}) { Pill(r.status) }
+    Feed {
+        item { Panel {
+            Title(r.deviceName,21)
+            Caption("${r.deviceId}   ·   ${r.inspector}   ·   ${stamp(r.time)}")
+            Text(r.address)
+            Text(r.note.ifBlank { "未填写备注" })
+            Photos(r.pictures())
+            if(op==null) Caption("已同步到服务器",Pine)
+            else if(op.conflict.isEmpty()) TextButton(onClick={schedule(ctx,true)}) { Text("本地已保存 · 点击重试同步") }
+        } }
+        if(op!=null && op.conflict.isNotEmpty()) item {
+            val other=Inspection.read(JSONObject(op.conflict))
+            Panel {
+                Title("其他设备更新了这张工单",16,Red)
+                Caption("服务器状态 · ${other.status}，本机变更已保留，等待确认。")
+                other.events().lastOrNull()?.let { Text("${it.actor} · ${it.note}"); Photos(it.photos) }
+                OutlinedButton(onClick={ask=true}) { Text("采用服务器版本") }
+                if(ask) Confirm("替换本地版本？","将放弃本机未同步的修改，随后可以重新处理工单。",{ask=false}) {
+                    ask=false
+                    scope.launch { vm.dao.merge(other,true); schedule(ctx,true) }
+                }
+            }
+        }
+        if(r.status!="正常") {
+            item { Panel {
+                Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    Title(r.category); Pill("严重度 · ${r.severity}",tone(r.severity))
+                }
+                Text(r.description)
+                if(r.advice.isNotBlank()) Caption("建议 · ${r.advice}")
+            } }
+            if(r.status!="已关闭" && op?.conflict.isNullOrEmpty()) item {
+                Action(when(r.status) { "待处理" -> "开始处理"; "处理中" -> "提交维修结果"; else -> "复查工单" }) { editing=true }
+            }
+            item { Title("处理时间线") }
+            items(r.events().reversed()) { e -> Panel {
+                Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    Pill(e.status); Caption("${e.actor} · ${stamp(e.time)}")
+                }
+                Text(e.note); Photos(e.photos)
+            } }
+        }
+    }
+    if(editing) UpdateSheet(vm,r,name) { editing=false }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun UpdateSheet(vm:InspectionController,r:Inspection,name:String,close:()->Unit) {
+    val ctx=LocalContext.current
+    val scope=rememberCoroutineScope()
+    var actor by rememberSaveable { mutableStateOf(name) }
+    var note by rememberSaveable { mutableStateOf("") }
+    var photos by rememberSaveable { mutableStateOf<List<String>>(arrayListOf()) }
+    var review by rememberSaveable { mutableStateOf("复查通过") }
+    var busy by remember { mutableStateOf(false) }
+    val repair=r.status=="处理中"
+    val check=r.status=="待复查"
+    val next=if(repair) "待复查" else if(check && review=="复查通过") "已关闭" else "处理中"
+    ModalBottomSheet(onDismissRequest={ if(!busy){ photos.forEach {ctx.photo(it).delete()};close()} },
+        sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(20.dp).imePadding(),
+            verticalArrangement=Arrangement.spacedBy(13.dp)) {
+            Title(if(check) "复查工单" else if(repair) "维修结果" else "接手工单",21)
+            Field(if(check) "复查人员" else "维修人员",actor) { actor=it.take(20) }
+            if(check) Choices(listOf("复查通过","退回维修"),review) { review=it }
+            if(repair || check) Field(if(check) "复查意见" else "维修说明",note,2) {note=it}
+            if(repair) PhotoEditor(photos,"维修照片") {photos=it}
+            Action("确认 · $next", !busy && actor.isNotBlank() && (!(repair||check) || note.isNotBlank())) {
+                busy=true
+                scope.launch {
+                    val text=if(check) "$review · $note" else note.ifBlank { "开始维修" }
+                    val event=Event(next,actor.trim(),text,photos)
+                    try {
+                        vm.dao.save(r.copy(status=next,version=r.version+1,
+                            history=JSONArray(r.history).put(event.json()).toString()))
+                        schedule(ctx);close()
+                    } catch(e:Exception) {ctx.tell("记录已变更，请刷新后再试")}
+                    finally {busy=false}
+                }
             }
         }
     }
