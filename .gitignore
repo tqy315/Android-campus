@@ -16,3 +16,5 @@ local.properties
 /backend/data/
 __pycache__/
 *.pyc
+/backend/backups/
+.kotlin/
